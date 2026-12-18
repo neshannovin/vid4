@@ -1,0 +1,96 @@
+name: Build Windows Installer
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Restore
+        run: dotnet restore BatchVideoStudio.sln
+
+      - name: Run core tests
+        run: dotnet test tests/BatchVideoStudio.Core.Tests/BatchVideoStudio.Core.Tests.csproj --configuration Release --no-restore
+
+      - name: Publish self-contained Windows app
+        run: >-
+          dotnet publish src/BatchVideoStudio.App/BatchVideoStudio.App.csproj
+          --configuration Release
+          --runtime win-x64
+          --self-contained true
+          -p:PublishSingleFile=false
+          -p:DebugType=None
+          -p:DebugSymbols=false
+          --output artifacts/publish
+
+      - name: Download FFmpeg tools
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP "ffmpeg-release-essentials.zip"
+          Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile $archive
+          $extract = Join-Path $env:RUNNER_TEMP "ffmpeg-extract"
+          Expand-Archive -Path $archive -DestinationPath $extract -Force
+          $ffmpeg = Get-ChildItem -Path $extract -Filter "ffmpeg.exe" -Recurse | Select-Object -First 1
+          $ffprobe = Get-ChildItem -Path $extract -Filter "ffprobe.exe" -Recurse | Select-Object -First 1
+          if (-not $ffmpeg -or -not $ffprobe) { throw "FFmpeg executables were not found in the downloaded archive." }
+          $tools = Join-Path (Resolve-Path "artifacts/publish") "tools"
+          New-Item -ItemType Directory -Force -Path $tools | Out-Null
+          Copy-Item $ffmpeg.FullName (Join-Path $tools "ffmpeg.exe")
+          Copy-Item $ffprobe.FullName (Join-Path $tools "ffprobe.exe")
+          Copy-Item "FFMPEG_NOTICES.md" "artifacts/publish/FFMPEG_NOTICES.md"
+          Copy-Item "LICENSE" "artifacts/publish/LICENSE"
+          $thirdParty = Join-Path (Resolve-Path "artifacts/publish") "third-party/ffmpeg"
+          New-Item -ItemType Directory -Force -Path $thirdParty | Out-Null
+          Get-ChildItem -Path $extract -File -Recurse | Where-Object { $_.Name -match '^(LICENSE|COPYING|README)' } | ForEach-Object {
+            Copy-Item $_.FullName (Join-Path $thirdParty $_.Name) -Force
+          }
+
+      - name: Install Inno Setup
+        run: choco install innosetup --yes --no-progress
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $publish = (Resolve-Path "artifacts/publish").Path
+          $output = (New-Item -ItemType Directory -Force "artifacts/release").FullName
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" `
+            "/DAppVersion=2.0.1" `
+            "/DSourceDir=$publish" `
+            "/DOutputDir=$output" `
+            "installer/BatchVideoStudio.iss"
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed with exit code $LASTEXITCODE" }
+          Compress-Archive -Path "artifacts/publish/*" -DestinationPath "artifacts/release/BatchVideoStudio-Portable.zip" -Force
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: BatchVideoStudio-Windows-x64
+          path: |
+            artifacts/release/BatchVideoStudio-Setup.exe
+            artifacts/release/BatchVideoStudio-Portable.zip
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release for version tags
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/release/BatchVideoStudio-Setup.exe
+            artifacts/release/BatchVideoStudio-Portable.zip
+          generate_release_notes: true
